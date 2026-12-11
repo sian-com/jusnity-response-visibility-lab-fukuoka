@@ -73,7 +73,8 @@ GRANT USAGE ON SEQUENCE lab_responses_response_id_seq,
 
 INSERT INTO lab_forms (form_code, title, collects_personal, is_open, confirmation_scope, closing_message)
 VALUES ('open-day-2026', '中学生 体験入学 参加申込フォーム（架空のデモ）', true, true,
-        'all',
+        -- 層1（設定層）：回答者に見せる範囲は本人の回答だけにして公開する
+        'own',
         'お申し込みを受け付けました。入力内容は下のボタンで確認できます。');
 
 INSERT INTO lab_operators (display_name, login_key) VALUES

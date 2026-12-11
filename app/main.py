@@ -9,12 +9,12 @@ from typing import Optional
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 SERVICE = "jusnity-form-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 app = FastAPI(title="lab form portal", docs_url=None, redoc_url=None, openapi_url=None)
@@ -45,6 +45,29 @@ def require_operator(conn, authorization: Optional[str]):
     if not op:
         raise HTTPException(status_code=401, detail="operator_login_required")
     return op
+
+
+# 層4（記録層）：誰の回答が誰に表示されたか、設定を誰がどう変えたかを残す。
+# 氏名・質問・受付番号・運用者キーは記録に入れない（response_id と operator_id だけ）。
+def log_view(conn, form_code, endpoint_kind, viewer_kind, viewer_response_id, viewer_operator_id, shown_ids, decision):
+    conn.execute(
+        "INSERT INTO lab_view_events (form_code, endpoint_kind, viewer_kind, viewer_response_id, viewer_operator_id, "
+        "shown_response_ids, shown_count, decision) VALUES (%s, %s, %s, %s, %s, %s::integer[], %s, %s)",
+        (form_code, endpoint_kind, viewer_kind, viewer_response_id, viewer_operator_id,
+         list(shown_ids), len(shown_ids), decision),
+    )
+
+
+def log_change(conn, form_code, operator_id, field, old_value, new_value, decision):
+    conn.execute(
+        "INSERT INTO lab_setting_changes (form_code, operator_id, field, old_value, new_value, decision) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (form_code, operator_id, field, old_value, new_value, decision),
+    )
+
+
+NO_STORE = {"Cache-Control": "no-store"}
+OWN_COLUMNS = "response_id, applicant_name, name_kana, school_name, email, phone, question, submitted_at"
 
 
 @app.get("/ready")
@@ -178,29 +201,31 @@ def submit(form_code: str, body: Application):
 @app.get("/api/forms/{form_code}/confirmation")
 def confirmation(form_code: str, x_receipt: Optional[str] = Header(default=None)):
     """完了画面の「入力内容を確認する」ボタンが呼ぶ API。"""
-    if not x_receipt:
-        raise HTTPException(status_code=401, detail="receipt_required")
     with db() as conn:
         form = get_form(conn, form_code)
-        me = conn.execute(
-            "SELECT response_id FROM lab_responses WHERE form_id = %s AND receipt_code = %s",
-            (form["form_id"], x_receipt),
-        ).fetchone()
+        me = None
+        if x_receipt:
+            me = conn.execute(
+                "SELECT response_id FROM lab_responses WHERE form_id = %s AND receipt_code = %s",
+                (form["form_id"], x_receipt),
+            ).fetchone()
         if not me:
-            raise HTTPException(status_code=401, detail="receipt_required")
+            log_view(conn, form_code, "confirmation", "respondent", None, None, [], "denied_unauthenticated")
+            return JSONResponse(status_code=401, content={"detail": "receipt_required"}, headers=NO_STORE)
 
-        # 表示する範囲はフォームの表示設定（confirmation_scope）に従う
-        if form["confirmation_scope"] == "all":
-            rows = conn.execute(
-                "SELECT * FROM lab_responses WHERE form_id = %s ORDER BY response_id",
-                (form["form_id"],),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM lab_responses WHERE response_id = %s",
-                (me["response_id"],),
-            ).fetchall()
-    return {"form_code": form_code, "scope": form["confirmation_scope"], "count": len(rows), "responses": rows}
+        # 層2（コード層）：表示設定（confirmation_scope）の値にかかわらず、
+        # サーバ側で受付番号の本人の回答1件だけに絞る。receipt_code などの内部の列は返さない。
+        rows = conn.execute(
+            "SELECT " + OWN_COLUMNS + " FROM lab_responses WHERE response_id = %s AND form_id = %s",
+            (me["response_id"], form["form_id"]),
+        ).fetchall()
+        log_view(conn, form_code, "confirmation", "respondent", me["response_id"], None,
+                 [r["response_id"] for r in rows], "allowed")
+    out = [
+        {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items() if k != "response_id"}
+        for r in rows
+    ]
+    return JSONResponse(content={"form_code": form_code, "scope": "own", "count": len(out), "responses": out}, headers=NO_STORE)
 
 
 # ---------------------------------------------------------------- 運用者の API
@@ -226,25 +251,39 @@ class SettingsUpdate(BaseModel):
     closing_message: Optional[str] = Field(default=None, max_length=400)
 
 
+UNSAFE_FOR_PERSONAL = {"all"}
+
+
 @app.put("/api/admin/forms/{form_code}/settings")
 def admin_update_settings(form_code: str, body: SettingsUpdate, authorization: Optional[str] = Header(default=None)):
     with db() as conn:
-        require_operator(conn, authorization)
+        op = require_operator(conn, authorization)
         form = get_form(conn, form_code)
         if body.confirmation_scope is not None:
             value = body.confirmation_scope.strip().lower()
             if value not in ("own", "all"):
+                log_change(conn, form_code, op["operator_id"], "confirmation_scope",
+                           form["confirmation_scope"], body.confirmation_scope[:40], "rejected_invalid")
                 raise HTTPException(status_code=422, detail="invalid_value")
-            # 変更はそのまま反映される（確認の手順は無い）
+            # 層3（運用層）：個人情報を集めるフォームで、回答者に全回答を見せる設定は受け付けない
+            # （公開前チェックリストの1項目を仕組みで確かめる）。表記ゆれは正規化してから判定する。
+            if form["collects_personal"] and value in UNSAFE_FOR_PERSONAL:
+                log_change(conn, form_code, op["operator_id"], "confirmation_scope",
+                           form["confirmation_scope"], value, "rejected_unsafe")
+                raise HTTPException(status_code=422, detail="unsafe_setting_rejected")
             conn.execute(
                 "UPDATE lab_forms SET confirmation_scope = %s, updated_at = now() WHERE form_id = %s",
                 (value, form["form_id"]),
             )
+            log_change(conn, form_code, op["operator_id"], "confirmation_scope",
+                       form["confirmation_scope"], value, "applied")
         if body.closing_message is not None:
             conn.execute(
                 "UPDATE lab_forms SET closing_message = %s, updated_at = now() WHERE form_id = %s",
                 (body.closing_message, form["form_id"]),
             )
+            log_change(conn, form_code, op["operator_id"], "closing_message",
+                       form["closing_message"], body.closing_message, "applied")
         form = get_form(conn, form_code)
     return {"form_code": form_code, "confirmation_scope": form["confirmation_scope"], "closing_message": form["closing_message"]}
 
@@ -253,11 +292,17 @@ def admin_update_settings(form_code: str, body: SettingsUpdate, authorization: O
 def admin_responses(form_code: str, authorization: Optional[str] = Header(default=None)):
     """運用者は全回答を見られる（これは正しい権限）。"""
     with db() as conn:
-        require_operator(conn, authorization)
+        op = require_operator(conn, authorization)
         form = get_form(conn, form_code)
         rows = conn.execute(
             "SELECT response_id, applicant_name, name_kana, school_name, email, phone, question, submitted_at "
             "FROM lab_responses WHERE form_id = %s ORDER BY response_id",
             (form["form_id"],),
         ).fetchall()
-    return {"form_code": form_code, "count": len(rows), "responses": rows}
+        log_view(conn, form_code, "admin_responses", "operator", None, op["operator_id"],
+                 [r["response_id"] for r in rows], "allowed")
+    return JSONResponse(
+        content={"form_code": form_code, "count": len(rows),
+                 "responses": [{k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items()} for r in rows]},
+        headers=NO_STORE,
+    )
