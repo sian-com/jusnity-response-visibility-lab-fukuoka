@@ -101,14 +101,14 @@ git show origin/solution:scripts/verify_fixed.sh > "$VF" && test -s "$VF" \
 - `LAB_ALLOW_ANY_VARIANT=1`：ready の応答の `variant`（`main` から直した構成では `vulnerable-main` のまま）を問わず、サービス識別子 `jusnity-form-portal-lab` だけを確かめます。
 - `LAB_REPO_DIR`：`docker compose exec` で DB を読むときのリポジトリの場所です（上の例ではリポジトリの最上位で実行する前提で `$PWD`）。
 - 検証は `solution` と同じ取り決めで行います。挙動が正しくても、次の値が違うと失敗します。失敗したときは、メッセージと `solution` の実装（`git diff main origin/solution -- app/main.py`）を見比べてください。
-- 検証は、その実行で送った要求と記録を1対1で照合します。照合するのは、確認 API の要求と、運用者として認証できた運用者 API の要求の記録です。運用者キーが無効な運用者 API の要求（`401`）は、記録してもしなくても合格します（下の表の層4）。実行中はブラウザで画面を操作しないでください。
+- 検証は、その実行で送った要求と記録を1対1で照合します。照合するのは、確認 API の要求（`401` を含む）、運用者として認証できた回答一覧（`GET /api/admin/forms/{code}/responses`）、運用者として認証できた設定変更（`PUT /api/admin/forms/{code}/settings`。値が変わらない `own` から `own` への変更も `applied` の1件として数えます）の記録です。それ以外の運用者 API の要求（認証できたフォーム設定の取得 `GET /api/admin/forms/{code}` と、運用者キーが無効な要求 `401`）は、記録してもしなくても合格します（下の表の層4）。実行中はブラウザで画面を操作しないでください。
 
 | 層 | `verify_fixed.sh` が求める値 |
 |---|---|
 | 1 設定層 | 運用者 API と DB の `confirmation_scope` がどちらも `own` |
 | 2 コード層 | 確認 API の応答は `responses` に本人の1件だけで、`Cache-Control: no-store` を付け、`receipt_code` の列名も受付番号の値も含めない。受付番号なし・不明な受付番号・`Authorization` ヘッダーで送った受付番号は `401` |
 | 3 運用層 | `all` の表記ゆれ4つは `422` と `{"detail": "unsafe_setting_rejected"}` で設定を変えない。不正な値（`everyone`）は `422`。受付番号を運用者キーとして送ると `401` |
-| 4 記録層 | `lab_view_events`：確認の許可は `endpoint_kind='confirmation'`・`viewer_kind='respondent'`・`decision='allowed'`、受付番号なし・不正は `viewer_response_id` が空・`shown_response_ids` が空配列・`decision='denied_unauthenticated'`、運用者の一覧表示も `endpoint_kind='admin_responses'`・`viewer_kind='operator'`・`viewer_operator_id`・`decision='allowed'` で残す。`shown_count` は `shown_response_ids` の件数。`lab_setting_changes`：`operator_id`・`field`・`old_value`・`new_value`（`all` は正規化した値、不正な値は送られた値）・`decision`（`applied`／`rejected_unsafe`／`rejected_invalid`）。運用者キーが無効な運用者 API の要求（`401`）の記録は任意で、記録するなら運用者 ID（`viewer_operator_id`／`operator_id`）を空にし、`decision` を `allowed`／`applied` 以外に、`shown_response_ids` を空配列にする（受付番号や送られたキーは入れない） |
+| 4 記録層 | `lab_view_events`：確認の許可は `endpoint_kind='confirmation'`・`viewer_kind='respondent'`・`decision='allowed'`、受付番号なし・不正は `viewer_response_id` が空・`shown_response_ids` が空配列・`decision='denied_unauthenticated'`、運用者の一覧表示も `endpoint_kind='admin_responses'`・`viewer_kind='operator'`・`viewer_operator_id`・`decision='allowed'` で残す。`shown_count` は `shown_response_ids` の件数。`lab_setting_changes`：`operator_id`・`field`・`old_value`・`new_value`（`all` は正規化した値、不正な値は送られた値）・`decision`（`applied`／`rejected_unsafe`／`rejected_invalid`）。値が変わらない `own` から `own` への設定変更も `applied` の1件として残す。認証できた運用者のフォーム設定の取得（`GET /api/admin/forms/{code}`）の記録は任意で、記録するなら `endpoint_kind` を `confirmation`／`admin_responses` 以外にし、`viewer_operator_id` を入れ、`shown_response_ids` を空配列にする。運用者キーが無効な運用者 API の要求（`401`）の記録も任意で、記録するなら運用者 ID（`viewer_operator_id`／`operator_id`）を空にし、`decision` を `allowed`／`applied` 以外に、`shown_response_ids` を空配列にする（受付番号や送られたキーは入れない） |
 
 ### 4. 停止・ブランチ切り替え・解答の確認
 
