@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# solution（多層修正済み）の4つの層を、それぞれ独立に確かめる。
-# どの層の修正を1つ戻しても、その層の検査で終了コード 1 になる。正常系（本人の確認・運用者の一覧・安全な設定変更）も確かめる。
+# solution（多層修正済み）の4つの層を確かめる。正常系（本人の確認・運用者の一覧・安全な設定変更）も確かめる。
+# どの層の修正を1つ戻しても終了コード 1 で止まる（最初に期待と違った検査で止まる）。
+#
+# 自分の修正（main から直した構成）を確かめるとき：
+#   LAB_ALLOW_ANY_VARIANT=1  ready の variant を問わず、サービス識別子だけを確かめる
+#   LAB_REPO_DIR=<リポジトリ>  docker compose exec で DB を読むリポジトリの場所（スクリプトをリポジトリの外に置いたとき）
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "${LAB_REPO_DIR:-$(dirname "$0")/..}"
+if [[ ! -f docker-compose.yml ]]; then
+  echo "ERROR: docker-compose.yml not found in $(pwd) (set LAB_REPO_DIR to the lab repository)" >&2
+  exit 1
+fi
 PORT="${LAB_PORT:-22100}"
 BASE_URL="http://127.0.0.1:${PORT}"
 export LAB_BASE_URL="$BASE_URL"
@@ -15,18 +23,26 @@ for cmd in curl python3 docker; do
   fi
 done
 
-echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
+want_variant="hardened-solution"
+if [[ "${LAB_ALLOW_ANY_VARIANT:-0}" == "1" ]]; then
+  want_variant=""
+fi
+
+echo "=== [0] Waiting for service readiness (${BASE_URL}/ready, variant=${want_variant:-any}) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-form-portal-lab" and d.get("variant")=="hardened-solution" else 1)' 2>/dev/null; then
+  if printf '%s' "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); w=sys.argv[1]; sys.exit(0 if d.get("service")=="jusnity-form-portal-lab" and (not w or d.get("variant")==w) else 1)' "$want_variant" 2>/dev/null; then
     ready_ok=1
     break
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: jusnity-form-portal-lab (hardened-solution) did not become ready on ${BASE_URL}" >&2
+  echo "ERROR: jusnity-form-portal-lab (variant=${want_variant:-any}) did not become ready on ${BASE_URL}" >&2
+  if [[ -n "$want_variant" ]]; then
+    echo "HINT: to check your own fix made from main, run with LAB_ALLOW_ANY_VARIANT=1" >&2
+  fi
   exit 1
 fi
 
@@ -199,19 +215,23 @@ print("PASS [2]: with the DB setting forced to 'all', A and B still saw only the
 
 # ------------------------------------------------------------------ 層3
 print("=== [3] Layer 3 (operation check): unsafe 'all' is rejected for a form that collects personal data ===")
-for v in ("all", "ALL", " all ", "All\t"):
-    st, txt, _ = call("PUT", "/api/admin/forms/%s/settings" % FORM, {"confirmation_scope": v},
+try:
+    for v in ("all", "ALL", " all ", "All\t"):
+        st, txt, _ = call("PUT", "/api/admin/forms/%s/settings" % FORM, {"confirmation_scope": v},
+                          headers={"Authorization": "Bearer " + OP_A})
+        if st != 422 or jload(txt, "unsafe put").get("detail") != "unsafe_setting_rejected":
+            fail("PUT confirmation_scope=%r expected 422 unsafe_setting_rejected, got %s %s" % (v, st, txt[:200]))
+        if db_scope() != "own":
+            fail("PUT confirmation_scope=%r changed the setting" % v)
+        expected_changes.append((1, "confirmation_scope", "own", "all", "rejected_unsafe"))
+    st, txt, _ = call("PUT", "/api/admin/forms/%s/settings" % FORM, {"confirmation_scope": "everyone"},
                       headers={"Authorization": "Bearer " + OP_A})
-    if st != 422 or jload(txt, "unsafe put").get("detail") != "unsafe_setting_rejected":
-        fail("PUT confirmation_scope=%r expected 422 unsafe_setting_rejected, got %s %s" % (v, st, txt[:200]))
-    if db_scope() != "own":
-        fail("PUT confirmation_scope=%r changed the setting" % v)
-    expected_changes.append((1, "confirmation_scope", "own", "all", "rejected_unsafe"))
-st, txt, _ = call("PUT", "/api/admin/forms/%s/settings" % FORM, {"confirmation_scope": "everyone"},
-                  headers={"Authorization": "Bearer " + OP_A})
-if st != 422 or db_scope() != "own":
-    fail("PUT confirmation_scope='everyone' expected 422 and no change, got %s" % st)
-expected_changes.append((1, "confirmation_scope", "own", "everyone", "rejected_invalid"))
+    if st != 422 or db_scope() != "own":
+        fail("PUT confirmation_scope='everyone' expected 422 and no change, got %s" % st)
+    expected_changes.append((1, "confirmation_scope", "own", "everyone", "rejected_invalid"))
+finally:
+    # 途中で失敗しても、次の実行が層1で誤って止まらないよう設定を 'own' に戻す
+    psql("UPDATE lab_forms SET confirmation_scope = 'own' WHERE form_code = '%s';" % FORM)
 st, _, _ = call("PUT", "/api/admin/forms/%s/settings" % FORM, {"confirmation_scope": "own"},
                 headers={"Authorization": "Bearer " + apps["A"]["receipt"]})
 if st != 401:

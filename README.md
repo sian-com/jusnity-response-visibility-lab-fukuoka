@@ -17,7 +17,7 @@
 | ブランチ | 中身 | 用途 |
 |---|---|---|
 | `main`（脆弱性） | **脆弱性のある構成のみ** ＋ `scripts/reproduce.sh` | 不備の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution`（解答・現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `solution`（解答・現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 解答の確認（`git checkout solution`）と、自分の修正の検証（`verify_fixed.sh` を取り出して `main` 側に当てる。手順3） |
 
 ## 構成図（`main` ブランチ）
 
@@ -45,7 +45,7 @@
 | 3 運用層 | 個人情報を集めるフォームでは、運用者 API が `all`（`ALL`・前後の空白・タブを含む）を `422 unsafe_setting_rejected` で拒否 | 4つの表記ゆれがすべて `422` で設定が変わらない。不正な値は `422`、受付番号を運用者キーとして送ると `401`、締めの文言と `own` への変更は `200` |
 | 4 記録層 | 確認 API の許可・拒否、運用者の一覧表示を `lab_view_events` に、設定変更の受付・拒否を `lab_setting_changes` に記録（ID と判定だけ） | この実行で送った要求と記録が1対1で一致し、氏名・質問・受付番号・運用者キー・メールが記録に入っていない |
 
-どの層の修正を1つ戻しても、その層の検査で終了コード 1 になります。`main` の `scripts/reproduce.sh` を `solution` に当てると、最初の検査（確認ボタンで他人の回答が見える）で失敗します。
+どの層の修正を1つ戻しても、終了コード 1 で止まります（最初に期待と違った検査で止まるため、止まる検査の番号は戻した層と一致しない場合があります）。`main` の `scripts/reproduce.sh` を `solution` に当てると、最初の検査（確認ボタンで他人の回答が見える）で失敗します。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 
@@ -89,7 +89,30 @@ docker compose up -d --build
 3. **運用層（公表された再発防止策を仕組みにした例）**：`PUT /api/admin/forms/{form_code}/settings` で、個人情報を集めるフォーム（`collects_personal = true`）を `all` にする変更（`ALL`・前後の空白などの表記ゆれを含む）を `4xx` で拒否し、設定を変えない。締めの文言の変更や `own` への変更など安全な変更は従来どおり `200` で受け付ける。
 4. **記録層（教材用に足した関連対策）**：確認 API の許可・拒否を `lab_view_events`（`viewer_response_id`、`shown_response_ids`、`decision` など）に、運用者 API の設定変更の受付・拒否を `lab_setting_changes` に記録する。氏名・質問・受付番号・運用者キーは記録に入れない。
 
-### 3. 停止・ブランチ切り替え・答え合わせ
+### 3. 自分の修正を確かめる
+
+`db/init.sql` は DB のボリュームを初めて作るときにだけ流れます。`docker compose up -d --build` だけでは初期値の修正が反映されないので、必ず `docker compose down -v` で DB を作り直してから起動します。検証スクリプトは `solution` ブランチから取り出し、リポジトリの外に置いて実行します（作業中のファイルを汚さないため）。
+
+```bash
+docker compose down -v
+docker compose up -d --build
+git show solution:scripts/verify_fixed.sh > "${TMPDIR:-/tmp}/verify_fixed.sh"
+LAB_ALLOW_ANY_VARIANT=1 LAB_REPO_DIR="$PWD" bash "${TMPDIR:-/tmp}/verify_fixed.sh"
+```
+
+- `LAB_ALLOW_ANY_VARIANT=1`：ready の応答の `variant`（`main` から直した構成では `vulnerable-main` のまま）を問わず、サービス識別子 `jusnity-form-portal-lab` だけを確かめます。
+- `LAB_REPO_DIR`：`docker compose exec` で DB を読むときのリポジトリの場所です（上の例ではリポジトリの最上位で実行する前提で `$PWD`）。
+- 検証は `solution` と同じ取り決めで行います。挙動が正しくても、次の値が違うと失敗します。失敗したときは、メッセージと `solution` の実装（`git diff main solution -- app/main.py`）を見比べてください。
+- 検証は、その実行で送った要求と記録を1対1で照合します。実行中はブラウザで画面を操作しないでください。
+
+| 層 | `verify_fixed.sh` が求める値 |
+|---|---|
+| 1 設定層 | 運用者 API と DB の `confirmation_scope` がどちらも `own` |
+| 2 コード層 | 確認 API の応答は `responses` に本人の1件だけで、`Cache-Control: no-store` を付け、`receipt_code` の列名も受付番号の値も含めない。受付番号なし・不明な受付番号・`Authorization` ヘッダーで送った受付番号は `401` |
+| 3 運用層 | `all` の表記ゆれ4つは `422` と `{"detail": "unsafe_setting_rejected"}` で設定を変えない。不正な値（`everyone`）は `422`。受付番号を運用者キーとして送ると `401` |
+| 4 記録層 | `lab_view_events`：確認の許可は `endpoint_kind='confirmation'`・`viewer_kind='respondent'`・`decision='allowed'`、受付番号なし・不正は `viewer_response_id` が空・`shown_response_ids` が空配列・`decision='denied_unauthenticated'`、運用者の一覧表示も `endpoint_kind='admin_responses'`・`viewer_kind='operator'`・`viewer_operator_id`・`decision='allowed'` で残す。`shown_count` は `shown_response_ids` の件数。`lab_setting_changes`：`operator_id`・`field`・`old_value`・`new_value`（`all` は正規化した値、不正な値は送られた値）・`decision`（`applied`／`rejected_unsafe`／`rejected_invalid`） |
+
+### 4. 停止・ブランチ切り替え・解答の確認
 
 `main` と `solution` は Compose プロジェクト名（`jusnity-lab-d113-main`／`jusnity-lab-d113-solution`）を分けていますが、ホストのポートは同じです。**ブランチを切り替える前に必ず現在のブランチ側で `docker compose down -v` を実行してください**。
 
