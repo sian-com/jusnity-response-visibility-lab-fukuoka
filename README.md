@@ -77,7 +77,10 @@
 
 ### 1. 脆弱性のある構成を起動して不備を再現する
 
+この手順は **`main` ブランチで**行います（`solution` ブランチには `scripts/reproduce.sh` がありません）。
+
 ```bash
+git checkout main
 docker compose up -d --build
 ./scripts/reproduce.sh
 ```

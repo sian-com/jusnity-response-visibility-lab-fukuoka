@@ -125,10 +125,12 @@ def check_own_only(who, apps, label):
     r = rows[0]
     if r.get("applicant_name") != me["body"]["applicant_name"] or r.get("question") != me["body"]["question"]:
         fail("%s: confirmation for %s does not show the applicant's own answer" % (label, who))
+    # 応答が \uXXXX でエスケープされていても見逃さないよう、パースし直した文字列でも探す
+    seen = txt + "\n" + json.dumps(d, ensure_ascii=False)
     for marker in (other["body"]["applicant_name"], other["body"]["question"], other["receipt"], other["body"]["email"]) + SEED_MARKERS[:10]:
-        if marker in txt:
+        if marker in seen:
             fail("%s: confirmation for %s leaked another applicant's value %r" % (label, who, marker))
-    if "receipt_code" in txt or me["receipt"] in txt:
+    if "receipt_code" in seen or me["receipt"] in seen:
         fail("%s: confirmation for %s returned the internal receipt column/value" % (label, who))
 
 
@@ -278,11 +280,22 @@ actual_changes = [(r["operator_id"], r["field"], r["old_value"], r["new_value"],
 if actual_changes != expected_changes:
     fail("setting change records mismatch\nexpected (%d): %r\nactual   (%d): %r" % (len(expected_changes), expected_changes, len(actual_changes), actual_changes))
 
+# 個人情報の有無は、学習者が足した列も含めて全列で確かめる（上の照合は決まった列だけを見ている）
+full_views = psql(
+    "SELECT coalesce(json_agg(to_jsonb(t) ORDER BY t.event_id)::text, '[]') FROM lab_view_events t "
+    "WHERE t.event_id > %d;" % start_view)
+full_changes = psql(
+    "SELECT coalesce(json_agg(to_jsonb(t) ORDER BY t.change_id)::text, '[]') FROM lab_setting_changes t "
+    "WHERE t.change_id > %d;" % start_change)
+record_blob = "\n".join((raw_views, raw_changes, full_views, full_changes,
+                         json.dumps(json.loads(full_views), ensure_ascii=False),
+                         json.dumps(json.loads(full_changes), ensure_ascii=False)))
 secrets_in_scope = [apps["A"]["receipt"], apps["B"]["receipt"], bad, OP_A, "tok_demo_operator_b",
                     apps["A"]["body"]["applicant_name"], apps["B"]["body"]["applicant_name"],
-                    apps["A"]["body"]["question"], apps["B"]["body"]["question"], apps["A"]["body"]["email"]] + list(SEED_MARKERS)
+                    apps["A"]["body"]["question"], apps["B"]["body"]["question"],
+                    apps["A"]["body"]["email"], apps["B"]["body"]["email"]] + list(SEED_MARKERS)
 for m in secrets_in_scope:
-    if m in raw_views or m in raw_changes:
+    if m in record_blob:
         fail("personal data or secret %r found in records" % m)
 print("PASS [4]: %d view records and %d setting-change records matched 1-to-1, with no names, questions, receipts or keys." % (len(actual_views), len(actual_changes)))
 PY
