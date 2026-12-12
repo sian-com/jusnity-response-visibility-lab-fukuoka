@@ -142,6 +142,9 @@ expected_changes = []
 # 1対1の照合からは外し、層4で「運用者 ID が空・許可/受付の判定でない・送った数以下」だけを確かめる
 unauth_op_views = 0
 unauth_op_changes = 0
+# 認証できた運用者の、回答一覧以外の閲覧系の要求（フォーム設定の取得）の数。これらの記録も任意なので、
+# 1対1の照合からは外し、層4で「回答を表示していない・運用者 ID がある・送った数以下」だけを確かめる
+auth_other_op_views = 0
 
 nonce = secrets.token_hex(4)
 apps = {}
@@ -169,6 +172,7 @@ print("=== [1] Layer 1 (setting): the form is published with confirmation_scope=
 st, txt, _ = call("GET", "/api/admin/forms/%s" % FORM, headers={"Authorization": "Bearer " + OP_A})
 if st != 200:
     fail("admin form GET expected 200, got %s" % st)
+auth_other_op_views += 1
 scope = jload(txt, "admin form").get("confirmation_scope")
 if scope != "own" or db_scope() != "own":
     fail("expected confirmation_scope='own' (api=%r)" % scope)
@@ -264,7 +268,7 @@ if st != 200 or nonce not in html_body:
 print("PASS [3]: 4 spellings of 'all' -> 422 with no change; invalid -> 422; receipt as operator -> 401; safe changes -> 200.")
 
 # ------------------------------------------------------------------ 層4
-print("=== [4] Layer 4 (records): every confirmation view and authenticated operator action of this run is recorded 1-to-1 without personal data ===")
+print("=== [4] Layer 4 (records): every confirmation view, authenticated operator responses list and authenticated setting change of this run is recorded 1-to-1 without personal data ===")
 raw_views = psql(
     "SELECT coalesce(json_agg(t ORDER BY t.event_id)::text, '[]') FROM ("
     "SELECT event_id, form_code, endpoint_kind, viewer_kind, viewer_response_id, viewer_operator_id, "
@@ -277,30 +281,43 @@ views = json.loads(raw_views)
 changes = json.loads(raw_changes)
 
 
-
-def is_unauth_operator_view(r):
-    # 運用者 API（確認 API 以外）で、運用者として認証できなかった要求の記録
-    return r["endpoint_kind"] != "confirmation" and r["viewer_operator_id"] is None
+def is_matched_view(r):
+    # 1対1で照合する記録：確認 API の要求と、認証できた運用者の回答一覧（admin_responses）
+    if r["endpoint_kind"] == "confirmation":
+        return True
+    return r["endpoint_kind"] == "admin_responses" and r["viewer_operator_id"] is not None
 
 
 def granted(decision):
     return str(decision or "").strip().lower() in ("allowed", "applied")
 
 
-optional_views = [r for r in views if is_unauth_operator_view(r)]
+# 照合しない運用者 API の閲覧の記録（任意）：運用者キーが無効な要求と、認証できた運用者のフォーム設定の取得
+optional_views = [r for r in views if not is_matched_view(r)]
+optional_unauth_views = [r for r in optional_views if r["viewer_operator_id"] is None]
+optional_auth_views = [r for r in optional_views if r["viewer_operator_id"] is not None]
 optional_changes = [r for r in changes if r["operator_id"] is None]
 for r in optional_views:
-    if granted(r["decision"]) or r["shown_response_ids"]:
-        fail("a view record for an operator request without a valid operator key must not be allowed or show answers: %r" % r)
+    if r["shown_response_ids"]:
+        fail("an optional operator view record (other than the responses list) must not show answers: %r" % r)
+for r in optional_unauth_views:
+    if granted(r["decision"]):
+        fail("a view record for an operator request without a valid operator key must not be allowed: %r" % r)
+for r in optional_auth_views:
+    if r["viewer_operator_id"] != 1:
+        fail("an optional view record of an authenticated operator request has the wrong operator id: %r" % r)
 for r in optional_changes:
     if granted(r["decision"]):
         fail("a setting-change record without an authenticated operator must not be applied: %r" % r)
-if len(optional_views) > unauth_op_views or len(optional_changes) > unauth_op_changes:
-    fail("more records for unauthenticated operator requests than were sent (views %d > %d or changes %d > %d)"
-         % (len(optional_views), unauth_op_views, len(optional_changes), unauth_op_changes))
+if (len(optional_unauth_views) > unauth_op_views or len(optional_auth_views) > auth_other_op_views
+        or len(optional_changes) > unauth_op_changes):
+    fail("more optional operator records than requests sent (unauthenticated views %d > %d, "
+         "authenticated form-setting views %d > %d, or unauthenticated changes %d > %d)"
+         % (len(optional_unauth_views), unauth_op_views, len(optional_auth_views), auth_other_op_views,
+            len(optional_changes), unauth_op_changes))
 
 actual_views = [(r["endpoint_kind"], r["viewer_kind"], r["viewer_response_id"], r["viewer_operator_id"],
-                 r["shown_response_ids"], r["decision"]) for r in views if not is_unauth_operator_view(r)]
+                 r["shown_response_ids"], r["decision"]) for r in views if is_matched_view(r)]
 if actual_views != expected_views:
     fail("view records mismatch\nexpected (%d): %r\nactual   (%d): %r" % (len(expected_views), expected_views, len(actual_views), actual_views))
 for r in views:
@@ -328,7 +345,7 @@ secrets_in_scope = [apps["A"]["receipt"], apps["B"]["receipt"], bad, OP_A, "tok_
 for m in secrets_in_scope:
     if m in record_blob:
         fail("personal data or secret %r found in records" % m)
-print("PASS [4]: %d view records and %d setting-change records matched 1-to-1 (%d optional records of unauthenticated operator requests), with no names, questions, receipts or keys."
+print("PASS [4]: %d view records and %d setting-change records matched 1-to-1 (%d optional records of other operator requests), with no names, questions, receipts or keys."
       % (len(actual_views), len(actual_changes), len(optional_views) + len(optional_changes)))
 PY
 

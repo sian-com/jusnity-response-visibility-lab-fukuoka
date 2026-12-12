@@ -43,7 +43,7 @@
 | 1 設定層 | `db/init.sql` でフォームの `confirmation_scope` を `own` にして公開 | 運用者 API と DB の両方で `own` を確認し、A・B それぞれの確認で本人の1件だけが返る |
 | 2 コード層 | 確認 API は表示設定を見ずに、受付番号の本人の回答1件だけを決まった列で返す（`receipt_code` を返さない、`Cache-Control: no-store`） | DB の設定を検査用に `all` へ直接書き換えても、A・B は本人の1件だけ（終わったら `own` に戻す）。受付番号なし・不明・別ヘッダーは `401`。運用者の一覧は全件が見える（正常系） |
 | 3 運用層 | 個人情報を集めるフォームでは、運用者 API が `all`（`ALL`・前後の空白・タブを含む）を `422 unsafe_setting_rejected` で拒否 | 4つの表記ゆれがすべて `422` で設定が変わらない。不正な値は `422`、受付番号を運用者キーとして送ると `401`、締めの文言と `own` への変更は `200` |
-| 4 記録層 | 確認 API の許可・拒否、運用者の一覧表示を `lab_view_events` に、設定変更の受付・拒否を `lab_setting_changes` に記録（ID と判定だけ） | この実行で送った確認 API の要求と、認証できた運用者の要求が、記録と1対1で一致し（運用者キーが無効な要求の記録は任意）、氏名・質問・受付番号・運用者キー・メールが記録に入っていない |
+| 4 記録層 | 確認 API の許可・拒否、運用者の一覧表示を `lab_view_events` に、設定変更の受付・拒否を `lab_setting_changes` に記録（ID と判定だけ） | この実行で送った確認 API の要求と、認証できた運用者の回答一覧・設定変更の要求が、記録と1対1で一致し（フォーム設定の取得と運用者キーが無効な要求の記録は任意）、氏名・質問・受付番号・運用者キー・メールが記録に入っていない |
 
 どの層の修正を1つ戻しても、終了コード 1 で止まります（最初に期待と違った検査で止まるため、止まる検査の番号は戻した層と一致しない場合があります）。`main` の `scripts/reproduce.sh` を `solution` に当てると、最初の検査（確認ボタンで他人の回答が見える）で失敗します。
 
@@ -115,14 +115,14 @@ git show origin/solution:scripts/verify_fixed.sh > "$VF" && test -s "$VF" \
 - `LAB_ALLOW_ANY_VARIANT=1`：ready の応答の `variant`（`main` から直した構成では `vulnerable-main` のまま）を問わず、サービス識別子 `jusnity-form-portal-lab` だけを確かめます。
 - `LAB_REPO_DIR`：`docker compose exec` で DB を読むときのリポジトリの場所です（上の例ではリポジトリの最上位で実行する前提で `$PWD`）。
 - 検証は `solution` と同じ取り決めで行います。挙動が正しくても、次の値が違うと失敗します。失敗したときは、メッセージと `solution` の実装（`git diff main origin/solution -- app/main.py`）を見比べてください。
-- 検証は、その実行で送った要求と記録を1対1で照合します。照合するのは、確認 API の要求と、運用者として認証できた運用者 API の要求の記録です。運用者キーが無効な運用者 API の要求（`401`）は、記録してもしなくても合格します（下の表の層4）。実行中はブラウザで画面を操作しないでください。
+- 検証は、その実行で送った要求と記録を1対1で照合します。照合するのは、確認 API の要求（`401` を含む）、運用者として認証できた回答一覧（`GET /api/admin/forms/{code}/responses`）、運用者として認証できた設定変更（`PUT /api/admin/forms/{code}/settings`。値が変わらない `own` から `own` への変更も `applied` の1件として数えます）の記録です。それ以外の運用者 API の要求（認証できたフォーム設定の取得 `GET /api/admin/forms/{code}` と、運用者キーが無効な要求 `401`）は、記録してもしなくても合格します（下の表の層4）。実行中はブラウザで画面を操作しないでください。
 
 | 層 | `verify_fixed.sh` が求める値 |
 |---|---|
 | 1 設定層 | 運用者 API と DB の `confirmation_scope` がどちらも `own` |
 | 2 コード層 | 確認 API の応答は `responses` に本人の1件だけで、`Cache-Control: no-store` を付け、`receipt_code` の列名も受付番号の値も含めない。受付番号なし・不明な受付番号・`Authorization` ヘッダーで送った受付番号は `401` |
 | 3 運用層 | `all` の表記ゆれ4つは `422` と `{"detail": "unsafe_setting_rejected"}` で設定を変えない。不正な値（`everyone`）は `422`。受付番号を運用者キーとして送ると `401` |
-| 4 記録層 | `lab_view_events`：確認の許可は `endpoint_kind='confirmation'`・`viewer_kind='respondent'`・`decision='allowed'`、受付番号なし・不正は `viewer_response_id` が空・`shown_response_ids` が空配列・`decision='denied_unauthenticated'`、運用者の一覧表示も `endpoint_kind='admin_responses'`・`viewer_kind='operator'`・`viewer_operator_id`・`decision='allowed'` で残す。`shown_count` は `shown_response_ids` の件数。`lab_setting_changes`：`operator_id`・`field`・`old_value`・`new_value`（`all` は正規化した値、不正な値は送られた値）・`decision`（`applied`／`rejected_unsafe`／`rejected_invalid`）。運用者キーが無効な運用者 API の要求（`401`）の記録は任意で、記録するなら運用者 ID（`viewer_operator_id`／`operator_id`）を空にし、`decision` を `allowed`／`applied` 以外に、`shown_response_ids` を空配列にする（受付番号や送られたキーは入れない） |
+| 4 記録層 | `lab_view_events`：確認の許可は `endpoint_kind='confirmation'`・`viewer_kind='respondent'`・`decision='allowed'`、受付番号なし・不正は `viewer_response_id` が空・`shown_response_ids` が空配列・`decision='denied_unauthenticated'`、運用者の一覧表示も `endpoint_kind='admin_responses'`・`viewer_kind='operator'`・`viewer_operator_id`・`decision='allowed'` で残す。`shown_count` は `shown_response_ids` の件数。`lab_setting_changes`：`operator_id`・`field`・`old_value`・`new_value`（`all` は正規化した値、不正な値は送られた値）・`decision`（`applied`／`rejected_unsafe`／`rejected_invalid`）。値が変わらない `own` から `own` への設定変更も `applied` の1件として残す。認証できた運用者のフォーム設定の取得（`GET /api/admin/forms/{code}`）の記録は任意で、記録するなら `endpoint_kind` を `confirmation`／`admin_responses` 以外にし、`viewer_operator_id` を入れ、`shown_response_ids` を空配列にする。運用者キーが無効な運用者 API の要求（`401`）の記録も任意で、記録するなら運用者 ID（`viewer_operator_id`／`operator_id`）を空にし、`decision` を `allowed`／`applied` 以外に、`shown_response_ids` を空配列にする（受付番号や送られたキーは入れない） |
 
 ### 4. 停止・ブランチ切り替え・解答の確認
 
