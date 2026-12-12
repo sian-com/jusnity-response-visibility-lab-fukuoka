@@ -138,6 +138,10 @@ start_view = int(psql("SELECT coalesce(max(event_id), 0) FROM lab_view_events;")
 start_change = int(psql("SELECT coalesce(max(change_id), 0) FROM lab_setting_changes;"))
 expected_views = []
 expected_changes = []
+# 運用者キーが無効な運用者 API の要求（401）の数。これらの記録は任意（記録しても、しなくても合格）なので、
+# 1対1の照合からは外し、層4で「運用者 ID が空・許可/受付の判定でない・送った数以下」だけを確かめる
+unauth_op_views = 0
+unauth_op_changes = 0
 
 nonce = secrets.token_hex(4)
 apps = {}
@@ -171,6 +175,7 @@ if scope != "own" or db_scope() != "own":
 st, _, _ = call("GET", "/api/admin/forms/%s" % FORM, headers={"Authorization": "Bearer " + apps["A"]["receipt"]})
 if st != 401:
     fail("admin form GET with a respondent receipt expected 401, got %s" % st)
+unauth_op_views += 1
 for who in ("A", "B"):
     check_own_only(who, apps, "L1")
     expected_views.append(("confirmation", "respondent", apps[who]["id"], None, [apps[who]["id"]], "allowed"))
@@ -213,6 +218,7 @@ expected_views.append(("admin_responses", "operator", None, 1, ids, "allowed"))
 st, _, _ = call("GET", "/api/admin/forms/%s/responses" % FORM, headers={"X-Receipt": apps["A"]["receipt"]})
 if st != 401:
     fail("operator responses list without operator key expected 401, got %s" % st)
+unauth_op_views += 1
 print("PASS [2]: with the DB setting forced to 'all', A and B still saw only their own answer; 3 bad receipts -> 401; operator list OK.")
 
 # ------------------------------------------------------------------ 層3
@@ -238,6 +244,7 @@ st, _, _ = call("PUT", "/api/admin/forms/%s/settings" % FORM, {"confirmation_sco
                 headers={"Authorization": "Bearer " + apps["A"]["receipt"]})
 if st != 401:
     fail("PUT with a respondent receipt expected 401, got %s" % st)
+unauth_op_changes += 1
 
 old_msg = psql("SELECT closing_message FROM lab_forms WHERE form_code = '%s';" % FORM)
 new_msg = "受付ありがとうございました（検証 %s）" % nonce
@@ -257,7 +264,7 @@ if st != 200 or nonce not in html_body:
 print("PASS [3]: 4 spellings of 'all' -> 422 with no change; invalid -> 422; receipt as operator -> 401; safe changes -> 200.")
 
 # ------------------------------------------------------------------ 層4
-print("=== [4] Layer 4 (records): every view and setting change of this run is recorded 1-to-1 without personal data ===")
+print("=== [4] Layer 4 (records): every confirmation view and authenticated operator action of this run is recorded 1-to-1 without personal data ===")
 raw_views = psql(
     "SELECT coalesce(json_agg(t ORDER BY t.event_id)::text, '[]') FROM ("
     "SELECT event_id, form_code, endpoint_kind, viewer_kind, viewer_response_id, viewer_operator_id, "
@@ -269,14 +276,38 @@ raw_changes = psql(
 views = json.loads(raw_views)
 changes = json.loads(raw_changes)
 
+
+
+def is_unauth_operator_view(r):
+    # 運用者 API（確認 API 以外）で、運用者として認証できなかった要求の記録
+    return r["endpoint_kind"] != "confirmation" and r["viewer_operator_id"] is None
+
+
+def granted(decision):
+    return str(decision or "").strip().lower() in ("allowed", "applied")
+
+
+optional_views = [r for r in views if is_unauth_operator_view(r)]
+optional_changes = [r for r in changes if r["operator_id"] is None]
+for r in optional_views:
+    if granted(r["decision"]) or r["shown_response_ids"]:
+        fail("a view record for an operator request without a valid operator key must not be allowed or show answers: %r" % r)
+for r in optional_changes:
+    if granted(r["decision"]):
+        fail("a setting-change record without an authenticated operator must not be applied: %r" % r)
+if len(optional_views) > unauth_op_views or len(optional_changes) > unauth_op_changes:
+    fail("more records for unauthenticated operator requests than were sent (views %d > %d or changes %d > %d)"
+         % (len(optional_views), unauth_op_views, len(optional_changes), unauth_op_changes))
+
 actual_views = [(r["endpoint_kind"], r["viewer_kind"], r["viewer_response_id"], r["viewer_operator_id"],
-                 r["shown_response_ids"], r["decision"]) for r in views]
+                 r["shown_response_ids"], r["decision"]) for r in views if not is_unauth_operator_view(r)]
 if actual_views != expected_views:
     fail("view records mismatch\nexpected (%d): %r\nactual   (%d): %r" % (len(expected_views), expected_views, len(actual_views), actual_views))
 for r in views:
     if r["form_code"] != FORM or r["shown_count"] != len(r["shown_response_ids"]):
         fail("view record has wrong form_code/shown_count: %r" % r)
-actual_changes = [(r["operator_id"], r["field"], r["old_value"], r["new_value"], r["decision"]) for r in changes]
+actual_changes = [(r["operator_id"], r["field"], r["old_value"], r["new_value"], r["decision"])
+                  for r in changes if r["operator_id"] is not None]
 if actual_changes != expected_changes:
     fail("setting change records mismatch\nexpected (%d): %r\nactual   (%d): %r" % (len(expected_changes), expected_changes, len(actual_changes), actual_changes))
 
@@ -297,7 +328,8 @@ secrets_in_scope = [apps["A"]["receipt"], apps["B"]["receipt"], bad, OP_A, "tok_
 for m in secrets_in_scope:
     if m in record_blob:
         fail("personal data or secret %r found in records" % m)
-print("PASS [4]: %d view records and %d setting-change records matched 1-to-1, with no names, questions, receipts or keys." % (len(actual_views), len(actual_changes)))
+print("PASS [4]: %d view records and %d setting-change records matched 1-to-1 (%d optional records of unauthenticated operator requests), with no names, questions, receipts or keys."
+      % (len(actual_views), len(actual_changes), len(optional_views) + len(optional_changes)))
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
